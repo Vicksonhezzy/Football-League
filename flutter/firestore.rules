@@ -1,0 +1,88 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function leaguePath() {
+      return /databases/$(database)/documents/utils/utils000;
+    }
+
+    function isAdmin() {
+      return signedIn()
+        && exists(leaguePath())
+        && request.auth.uid in get(leaguePath()).data.get('admins', []);
+    }
+
+    // A new player appends exactly their own uid and club, and nothing else.
+    function isJoiningSelf() {
+      let before = resource.data;
+      let after = request.resource.data;
+      let teamsBefore = before.get('listOfTeams', []);
+      let teamsAfter = after.listOfTeams;
+      return signedIn()
+        && !(request.auth.uid in before.get('users', []))
+        && after.diff(before).affectedKeys()
+             .hasOnly(['users', 'listOfTeams', 'seasons', 'admins'])
+        && after.users == before.get('users', []).concat([request.auth.uid])
+        && teamsAfter.size() == teamsBefore.size() + 1
+        && teamsAfter.hasAll(teamsBefore)
+        && teamsAfter[teamsAfter.size() - 1].ownerUid == request.auth.uid
+        && after.get('admins', []) == before.get('admins', [])
+        && (before.get('seasons', []).size() > 0
+              ? after.seasons == before.seasons
+              : after.seasons.size() == 1);
+    }
+
+    // The league: seasons, players, clubs and admins.
+    match /utils/utils000 {
+      allow read: if signedIn();
+      // Whoever creates the league is its first admin.
+      allow create: if signedIn()
+        && request.resource.data.admins == [request.auth.uid]
+        && request.resource.data.users == [request.auth.uid]
+        && request.resource.data.listOfTeams.size() == 1;
+      allow update: if isAdmin() || isJoiningSelf();
+      allow delete: if false;
+    }
+
+    // Clubs taking part in a season. Players add their own when joining.
+    match /table/{season}/table/{clubId} {
+      allow read: if signedIn();
+      allow create: if isAdmin()
+        || (signedIn()
+            && clubId == request.auth.uid
+            && request.resource.data.ownerUid == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    // Admins manage fixtures and can correct any result. The two players in
+    // a match can enter its score until it's marked full time.
+    match /fixtures/{season}/fixtures/{fixtureId} {
+      allow read: if signedIn();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (signedIn()
+            && request.auth.uid in [resource.data.get('homeOwner', ''),
+                                    resource.data.get('awayOwner', '')]
+            && resource.data.played == false
+            && request.resource.data.diff(resource.data).affectedKeys()
+                 .hasOnly(['homeScore', 'awayScore', 'played', 'started']));
+    }
+
+    // Match-day reminders. The `announce` Cloud Function sends them.
+    match /announcements/{id} {
+      allow create: if isAdmin()
+        && request.resource.data.createdBy == request.auth.uid;
+      allow read: if isAdmin();
+    }
+
+    // Everything else, including the old `apiKey` collection, is closed.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
